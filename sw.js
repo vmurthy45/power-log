@@ -1,5 +1,5 @@
 /* Power Log service worker — precache the app shell so it opens with zero signal. */
-const CACHE = "powerlog-v1";
+const CACHE = "powerlog-v2";
 const ASSETS = [
   "./",
   "./index.html",

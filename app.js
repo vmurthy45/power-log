@@ -33,6 +33,57 @@ function uid() {
   return (crypto.randomUUID ? crypto.randomUUID() : "id-" + Date.now() + "-" + Math.random().toString(36).slice(2));
 }
 
+/* ---------------- rates (app-specific: electricity tariff) ---------------- */
+const RATES_LS = "powerlog.rates";
+let rates = null; // {unitRate ¢/kWh, dailyFixed ¢/day, gst:boolean}
+
+function loadRates() {
+  try { rates = JSON.parse(localStorage.getItem(RATES_LS)); } catch (e) { rates = null; }
+  if (rates && !(rates.unitRate > 0)) rates = null;
+}
+
+// Cost from tariff, matching how the bill itself rounds: each line to the cent,
+// GST on the subtotal. Returns {lines:[[label,amount]], total} or null if not computable.
+function computeCost(usage, days) {
+  if (!rates || !(usage > 0)) return null;
+  if (rates.dailyFixed > 0 && !(days > 0)) return null; // can't prorate the fixed charge
+  const lines = [];
+  let total = +(usage * rates.unitRate / 100).toFixed(2);
+  lines.push([`${fmtUsage(usage)} kWh × ${rates.unitRate}¢`, total]);
+  if (rates.dailyFixed > 0) {
+    const f = +(days * rates.dailyFixed / 100).toFixed(2);
+    lines.push([`${days} days × ${rates.dailyFixed}¢`, f]);
+    total = +(total + f).toFixed(2);
+  }
+  if (rates.gst) {
+    const g = +(total * 0.15).toFixed(2);
+    lines.push(["GST 15%", g]);
+    total = +(total + g).toFixed(2);
+  }
+  return { lines, total };
+}
+
+function renderRatesForm() {
+  $("#rUnit").value = rates ? rates.unitRate : "";
+  $("#rFixed").value = rates && rates.dailyFixed ? rates.dailyFixed : "";
+  $("#rGst").checked = rates ? !!rates.gst : true;
+}
+
+function onSaveRates() {
+  const unitRate = parseFloat($("#rUnit").value);
+  const dailyFixed = parseFloat($("#rFixed").value);
+  if (unitRate > 0) {
+    rates = { unitRate, dailyFixed: dailyFixed > 0 ? dailyFixed : 0, gst: $("#rGst").checked };
+    localStorage.setItem(RATES_LS, JSON.stringify(rates));
+    toast("Rates saved — cost now auto-calculates");
+  } else {
+    rates = null;
+    localStorage.removeItem(RATES_LS);
+    toast("Rates cleared — enter cost manually");
+  }
+  renderRatesForm();
+}
+
 /* ---------------- derived data ---------------- */
 function sorted() {
   return [...entries].sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
@@ -125,6 +176,7 @@ function providers() {
 
 function prepAddForm() {
   editingId = null;
+  costTouched = false;
   $("#addTitle").textContent = "Add " + CFG.noun;
   $("#saveBtn").textContent = "Save " + CFG.noun;
   $("#cancelEditBtn").hidden = true;
@@ -173,18 +225,34 @@ function formDays() {
   return null;
 }
 
+let costTouched = false; // user typed in the cost field — stop auto-filling it
+
 function updateLiveCalc() {
   const usage = parseFloat($("#fUsage").value);
-  const cost = parseFloat($("#fCost").value);
+  const days = formDays();
   const box = $("#liveCalc");
   box.textContent = "";
-  if (usage > 0 && cost > 0) {
+  const calc = computeCost(usage, days);
+  if (calc && !costTouched) $("#fCost").value = calc.total.toFixed(2);
+  const cost = parseFloat($("#fCost").value);
+  if (calc) {
+    for (const [label, amt] of calc.lines) {
+      const s = el("div");
+      s.append(label + "  ");
+      s.appendChild(el("strong", null, fmtMoney(amt)));
+      box.appendChild(s);
+    }
+    const t = el("div");
+    t.append("Calculated total ");
+    t.appendChild(el("strong", null, fmtMoney(calc.total)));
+    if (costTouched && cost > 0 && Math.abs(cost - calc.total) > 0.005) t.append(" — using your entered cost");
+    box.appendChild(t);
+  } else if (usage > 0 && cost > 0) {
     const s = el("div");
     s.append("Effective rate ");
     s.appendChild(el("strong", null, fmtRate(cost / usage) + "/" + CFG.unit));
     box.appendChild(s);
   }
-  const days = formDays();
   if (usage > 0 && days) {
     const s = el("div");
     s.append(`Over ${days} days that's `);
@@ -230,6 +298,7 @@ function startEdit(id) {
   const e = entries.find((x) => x.id === id);
   if (!e) return;
   editingId = id;
+  costTouched = true; // keep the saved cost unless the user changes it
   switchTab("add");
   $("#addTitle").textContent = "Edit " + CFG.noun;
   $("#saveBtn").textContent = "Save changes";
@@ -880,6 +949,7 @@ function importCSV(text) {
 }
 
 function renderData() {
+  renderRatesForm();
   $("#dataSummary").textContent =
     `${entries.length} ${CFG.noun}${entries.length === 1 ? "" : "s"} on this device.`;
   $("#shareBtn").hidden = !(navigator.share && navigator.canShare &&
@@ -905,6 +975,7 @@ function cycleTheme() {
 /* ---------------- wire up ---------------- */
 function init() {
   load();
+  loadRates();
   applyTheme();
 
   document.querySelectorAll(".tabbar button").forEach((b) =>
@@ -914,8 +985,11 @@ function init() {
     }));
 
   $("#billForm").addEventListener("submit", onSubmitBill);
+  // must run before updateLiveCalc so a hand-typed cost isn't auto-filled over
+  $("#fCost").addEventListener("input", () => { costTouched = true; });
   ["fUsage", "fCost", "fDays", "fDate"].forEach((id) =>
     $("#" + id).addEventListener("input", updateLiveCalc));
+  $("#saveRatesBtn").addEventListener("click", onSaveRates);
   $("#cancelEditBtn").addEventListener("click", () => { editingId = null; switchTab("history"); });
   $("#deleteBtn").addEventListener("click", () => {
     if (!editingId) return;
